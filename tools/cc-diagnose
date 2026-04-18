@@ -249,7 +249,7 @@ def diagnose(model_name):
         # Disk size comes from /api/tags — much clearer than allocated memory
         disk_size_gb = 0.0
         try:
-            tags = list_installed_models()
+            tags = ollama_get("/api/tags").get("models", [])
             for m in tags:
                 if m.get("name") == model_name or m.get("model") == model_name:
                     disk_size_gb = round(m.get("size", 0) / 1e9, 1)
@@ -457,26 +457,61 @@ def diagnose(model_name):
     print()
 
 
+# ── Live token/s watcher ──────────────────────────────────────────────────────
+def watch(model_name):
+    """Stream live token/s by running short generations repeatedly (Ctrl+C to stop)."""
+    print(f"\n{bold(cyan('cc-diagnose --watch'))} — {model_name}")
+    print(dim("  Streaming live token/s  (Ctrl+C to stop)\n"))
+    print(f"  {'Probe':<6}  {'Prefill tok/s':>14}  {'Gen tok/s':>10}  {'Load':>7}")
+    print(f"  {'─'*6}  {'─'*14}  {'─'*10}  {'─'*7}")
+
+    probe_num = 0
+    try:
+        while True:
+            probe_num += 1
+            prompt_tps, gen_tps, load_s, err = probe_token_speed(model_name)
+            if err:
+                print(f"  {probe_num:<6}  {red(f'error: {err}')}")
+            else:
+                gen_colour = green if gen_tps > 20 else (yellow if gen_tps > 8 else red)
+                pre_colour = green if prompt_tps > 200 else (yellow if prompt_tps > 50 else red)
+                load_str   = f"{load_s:.1f}s" if load_s > 0.2 else "hot"
+                load_colour = green if load_s < 0.5 else yellow
+                print(
+                    f"  {probe_num:<6}  "
+                    f"{pre_colour(f'{prompt_tps:>12.1f}')}"
+                    f"  {gen_colour(f'{gen_tps:>10.1f}')}"
+                    f"  {load_colour(f'{load_str:>7}')}"
+                )
+            time.sleep(5)
+    except KeyboardInterrupt:
+        print(f"\n{dim('  stopped.')}\n")
+
+
 # ── Entry point ───────────────────────────────────────────────────────────────
 def main():
     parser = argparse.ArgumentParser(
         description="cc-diagnose: Ollama performance diagnostic for claude-controller"
     )
     parser.add_argument("model", nargs="?", help="Model name to diagnose (default: last used)")
+    parser.add_argument("--watch", action="store_true",
+                        help="Stream live token/s every 5s (Ctrl+C to stop)")
     args = parser.parse_args()
 
     model = args.model
     if not model:
         model = last_used_model()
     if not model:
-        # Try to get from CLAUDE_MODEL env
         model = os.environ.get("CLAUDE_MODEL", "")
     if not model:
         print(red("No model specified and no last-used model found."))
         print(f"Usage: cc-diagnose <model>   e.g. cc-diagnose qwen3-coder:latest")
         sys.exit(1)
 
-    diagnose(model)
+    if args.watch:
+        watch(model)
+    else:
+        diagnose(model)
 
 if __name__ == "__main__":
     main()

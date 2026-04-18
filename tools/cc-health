@@ -194,6 +194,32 @@ def check_tool_loop(tool_calls):
         prev = sig
     return flags
 
+def check_agent_failures(tool_calls):
+    """AGENT_FAILURE: Agent tool called with Claude model names LiteLLM cannot resolve."""
+    claude_patterns = ["claude-sonnet", "claude-opus", "claude-haiku", "sonnet", "opus"]
+    flags = []
+    agent_calls = [c for c in tool_calls if c["tool"] == "Agent"]
+    for call in agent_calls:
+        model_arg = str(call["input"].get("model", ""))
+        for pat in claude_patterns:
+            if pat in model_arg.lower():
+                flags.append(
+                    f"Agent tool called with Claude model name '{model_arg}' — "
+                    f"LiteLLM proxy has no Anthropic credentials, returns HTTP 400. "
+                    f"Fix: CLAUDE_CODE_SYSTEM_PROMPT injected by claude-controller blocks this. (session 3ae0395b)"
+                )
+                break
+    # Shallow fallback: Agent used but no Read or Bash followed
+    tool_names = [c["tool"] for c in tool_calls]
+    if agent_calls and "Read" not in tool_names and "Bash" not in tool_names:
+        flags.append(
+            "Agent tool failed and model fell back to Glob-only — no file contents read. "
+            "Output will be filenames-only, not a real analysis. "
+            "Fix: system prompt instructs model to use Read/Bash directly. (session 3ae0395b)"
+        )
+    return flags
+
+
 def check_wrong_params(tool_calls):
     flags = []
     pages_empty = sum(1 for c in tool_calls if c["tool"] == "Read" and c["input"].get("pages") == "")
@@ -339,6 +365,7 @@ def analyse(path):
         ("🔴 SYNTHETIC_ERROR",  check_synthetic_error(turns),             RED),
         ("🔴 TOOL_LOOP",        check_tool_loop(tool_calls),               RED),
         ("🔴 WRONG_PARAMS",     check_wrong_params(tool_calls),            RED),
+        ("🟡 AGENT_FAILURE",    check_agent_failures(tool_calls),          YELLOW),
         ("🔴 RAW_XML",          check_raw_xml(texts),                      RED),
         ("🔴 ZERO_OUTPUT",      check_zero_output(turns, texts),           RED),
         ("🟡 ROLE_SWITCH",      check_role_switch(texts),                  YELLOW),

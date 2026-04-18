@@ -188,11 +188,30 @@ YAML
   ok "LiteLLM config written (drop_params: true enforced)"
 }
 
+litellm_healthy() {
+  # Confirms LiteLLM actually responds to HTTP — not just holding a TCP socket
+  curl -sf --max-time 3 \
+    -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+    "http://localhost:$LITELLM_PORT/health" > /dev/null 2>&1
+}
+
 start_litellm() {
-  if litellm_running; then
+  # Port open AND HTTP responds = genuinely running
+  if litellm_running && litellm_healthy; then
     ok "LiteLLM already running on :$LITELLM_PORT"
     return
   fi
+
+  # Port open but no HTTP = stale socket from a crashed process — clean it up
+  if litellm_running && ! litellm_healthy; then
+    warn "LiteLLM port $LITELLM_PORT open but not responding — cleaning up stale process..."
+    local stale_pid
+    stale_pid="$(lsof -ti :$LITELLM_PORT 2>/dev/null || true)"
+    [[ -n "$stale_pid" ]] && kill -9 "$stale_pid" 2>/dev/null || true
+    rm -f "$LITELLM_PID"
+    sleep 1
+  fi
+
   command -v litellm &>/dev/null || die "litellm not installed. Run: pip install 'litellm[proxy]' --break-system-packages"
   generate_litellm_config
   load_keys
@@ -202,12 +221,13 @@ start_litellm() {
   nohup litellm --config "$LITELLM_CONFIG" --port "$LITELLM_PORT" \
     >> "$LITELLM_LOG" 2>&1 &
   echo $! > "$LITELLM_PID"
+  # Wait up to 8s for HTTP health response, not just TCP port open
   local i=0
-  while ! litellm_running && [[ $i -lt 16 ]]; do
+  while ! litellm_healthy && [[ $i -lt 16 ]]; do
     sleep 0.5
     i=$((i+1))
   done
-  litellm_running || die "LiteLLM failed to start — check $LITELLM_LOG"
+  litellm_healthy || die "LiteLLM failed to start — check $LITELLM_LOG"
   ok "LiteLLM started (PID $(cat "$LITELLM_PID"))"
 }
 
@@ -222,6 +242,85 @@ stop_litellm() {
     pid="$(lsof -ti :"$LITELLM_PORT" 2>/dev/null || true)"
     [[ -n "$pid" ]] && kill "$pid" && ok "LiteLLM (PID $pid) stopped" || info "LiteLLM not running"
   fi
+}
+
+# ── Pre-flight endpoint health check ─────────────────────────────────────────
+preflight_check() {
+  # Usage: preflight_check <url> <label>
+  # Verifies the target endpoint is reachable before exec-ing into Claude Code.
+  # Fails fast — a local ECONNRESET will never self-heal without manual intervention.
+  local url="$1" label="$2"
+  local host host_only port
+  host="$(echo "$url" | sed 's|http://||;s|/.*||')"
+  host_only="$(echo "$host" | cut -d: -f1)"
+  port="$(echo "$host" | cut -d: -f2)"
+  port="${port:-80}"
+
+  info "Checking $label is reachable at $url..."
+
+  # Step 1: TCP check
+  if ! nc -z -w2 "$host_only" "$port" 2>/dev/null; then
+    echo ""
+    echo -e "${RED}${BOLD}  ✗ Cannot reach $label — nothing listening on $host_only:$port${RESET}"
+    echo ""
+    case "$label" in
+      Ollama*)
+        echo -e "  Start Ollama with:  ${CYAN}ollama serve${RESET}"
+        echo -e "  Then re-run:        ${CYAN}claude-controller${RESET}"
+        ;;
+      LiteLLM*)
+        echo -e "  LiteLLM should start automatically — check log:"
+        echo -e "  ${CYAN}tail -20 $LITELLM_LOG${RESET}"
+        ;;
+    esac
+    echo ""
+    exit 1
+  fi
+
+  # Step 2: HTTP check — confirms the process is actually serving, not just holding the port.
+  # This catches the race where a dying process holds the TCP socket but won't answer HTTP.
+  local http_ok=false
+  case "$label" in
+    Ollama*)
+      # GET / returns "Ollama is running" as plain text
+      curl -sf --max-time 3 "http://$host/" > /dev/null 2>&1 && http_ok=true
+      ;;
+    LiteLLM*)
+      # GET /health with master key
+      curl -sf --max-time 3         -H "Authorization: Bearer $LITELLM_MASTER_KEY"         "http://$host/health" > /dev/null 2>&1 && http_ok=true
+      ;;
+  esac
+
+  if [[ "$http_ok" == false ]]; then
+    echo ""
+    echo -e "${RED}${BOLD}  ✗ $label port is open but not responding to HTTP${RESET}"
+    echo -e "${RED}    Process may be starting up or crashed. Waiting 3s and retrying...${RESET}"
+    sleep 3
+    case "$label" in
+      Ollama*)
+        curl -sf --max-time 5 "http://$host/" > /dev/null 2>&1 && http_ok=true ;;
+      LiteLLM*)
+        curl -sf --max-time 5           -H "Authorization: Bearer $LITELLM_MASTER_KEY"           "http://$host/health" > /dev/null 2>&1 && http_ok=true ;;
+    esac
+    if [[ "$http_ok" == false ]]; then
+      echo -e "${RED}    Still not responding. Check log: ${CYAN}tail -20 $LITELLM_LOG${RESET}"
+      exit 1
+    fi
+  fi
+
+  ok "$label healthy at $url"
+}
+
+# ── Environment sanitization ───────────────────────────────────────────────────
+sanitize_env() {
+  # Clear all backend-related env vars before setting new ones.
+  # Prevents stale vars from a previous backend leaking into the new session —
+  # the root cause of the port-11435 ECONNRESET in session 16cf1026.
+  unset ANTHROPIC_BASE_URL
+  unset ANTHROPIC_AUTH_TOKEN
+  unset ANTHROPIC_API_KEY
+  unset CLAUDE_MODEL
+  unset OLLAMA_KEEP_ALIVE
 }
 
 # ── State persistence ─────────────────────────────────────────────────────────
@@ -247,7 +346,7 @@ except: print(' ')
 # ── Apply backends ────────────────────────────────────────────────────────────
 apply_anthropic() {
   local model="$1"
-  unset ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN 2>/dev/null || true
+  sanitize_env
   export CLAUDE_MODEL="$model"
   save_state "anthropic" "$model"
   ok "Backend: Anthropic (native) — $model"
@@ -268,6 +367,53 @@ apply_ollama() {
 
   local AGENTIC_MINIMUM=16384
   local launch_model="$model"
+
+  # If num_ctx_recommended is larger than VRAM can hold, scale it down automatically.
+  # nvidia-smi gives us free VRAM; each MB of KV cache = 2*ctx*layers*kv_heads*head_dim*2 bytes.
+  # We delegate this calculation to the resolver's full profile which has the architecture info.
+  local vram_safe_ctx
+  vram_safe_ctx="$(python3 - "$num_ctx_recommended" "$resolved_json" <<'PEOF'
+import sys, json
+requested = int(sys.argv[1])
+try:
+    d = json.loads(sys.argv[2])
+    info = d  # resolved ModelInfo as dict
+    # Get architecture details for KV estimate
+    # These come from model_info via ollama show — not always present
+    # Fall back to requested if we cannot compute
+    import subprocess, re
+    smi = subprocess.run(
+        ["nvidia-smi","--query-gpu=memory.free","--format=csv,noheader,nounits"],
+        capture_output=True, text=True, timeout=5
+    )
+    if smi.returncode != 0:
+        print(requested); sys.exit(0)
+    free_mb = int(smi.stdout.strip().split()[0])
+    # Conservative: reserve 1 GB for overhead
+    usable_mb = max(0, free_mb - 1024)
+    if usable_mb <= 0:
+        print(requested); sys.exit(0)
+    # Try candidate ctx values largest-first, pick first that fits
+    for ctx in [131072, 65536, 32768, 16384, 8192]:
+        if ctx > requested:
+            continue
+        # Rough KV estimate: 0.5 MB per 1K ctx (conservative for MoE/dense 30B)
+        est_mb = ctx / 1024 * 0.5 * 1024  # ~0.5 MB per token per layer rough
+        # Better: if we have layer info use it
+        # Without it, use rule of thumb: ~100 MB per 1K ctx for a 30B model
+        est_mb = ctx / 1024 * 100
+        if est_mb < usable_mb:
+            print(ctx); sys.exit(0)
+    print(8192)
+except Exception:
+    print(requested)
+PEOF
+  )"
+  # If VRAM check scaled it down, use that instead of the resolver recommendation
+  if [[ -n "$vram_safe_ctx" && "$vram_safe_ctx" =~ ^[0-9]+$ && "$vram_safe_ctx" -lt "$num_ctx_recommended" ]]; then
+    warn "num_ctx scaled from $num_ctx_recommended → $vram_safe_ctx to fit in available VRAM."
+    num_ctx_recommended="$vram_safe_ctx"
+  fi
 
   # OLLAMA_NUM_CTX is a client-side env var — Ollama ignores it for HTTP API requests.
   # The only reliable way to set num_ctx for Claude Code is to bake it into the Modelfile.
@@ -306,6 +452,8 @@ apply_ollama() {
     launch_model="$model"
   fi
 
+  sanitize_env
+  preflight_check "http://localhost:11434" "Ollama"
   # Keep model loaded between Claude Code requests — avoids cold-start on every turn
   export OLLAMA_KEEP_ALIVE="${OLLAMA_KEEP_ALIVE:-30m}"
   export ANTHROPIC_BASE_URL="http://localhost:11434"
@@ -313,20 +461,49 @@ apply_ollama() {
   export ANTHROPIC_API_KEY="ollama"
   export CLAUDE_MODEL="$launch_model"
   save_state "ollama" "$launch_model"
-  ok "Backend: Ollama — $launch_model  [num_ctx: ${num_ctx_modelfile:-$num_ctx_recommended}]"
+  echo ""
+  bold "  ┌─ Session config ─────────────────────────────────┐"
+  echo -e "  │  Backend:   Ollama (direct, no proxy)             │"
+  echo -e "  │  Endpoint:  http://localhost:11434                 │"
+  echo -e "  │  Model:     $launch_model"
+  bold "  └───────────────────────────────────────────────────┘"
+  echo ""
   info "Launching Claude Code..."
   exec claude --model "$launch_model"
 }
 
 apply_litellm() {
   local model="$1" display="$2"
+  sanitize_env
   start_litellm
+  preflight_check "http://localhost:$LITELLM_PORT" "LiteLLM"
   export ANTHROPIC_BASE_URL="http://localhost:$LITELLM_PORT"
   export ANTHROPIC_AUTH_TOKEN="$LITELLM_MASTER_KEY"
   export ANTHROPIC_API_KEY="$LITELLM_MASTER_KEY"
   export CLAUDE_MODEL="$model"
+
+  # Inject a system prompt that fixes two known gpt-4o failure modes observed in sessions:
+  #   1. Agent tool spawning Claude model names (claude-sonnet-4-6, claude-opus-4-7) which
+  #      LiteLLM rejects with HTTP 400 — session 3ae0395b
+  #   2. Shallow fallback to Glob-only analysis after Agent failure — never reads file contents
+  #   3. pages:"" empty string on Read tool — session a7385301
+  export CLAUDE_CODE_SYSTEM_PROMPT="You are operating via a LiteLLM proxy that does NOT have access to Anthropic Claude models.
+
+CRITICAL RULES:
+1. Never use the Agent tool. Do not attempt to spawn sub-agents with any model name (sonnet, opus, claude-sonnet-4-6, claude-opus-4-7, or any Claude variant). The Agent tool will always fail in this environment.
+2. Analyze codebases by reading files directly. Use Read, Glob, and Bash tools yourself — do not delegate to sub-agents.
+3. When using the Read tool on a plain text or code file, NEVER include a 'pages' parameter. Only use 'offset' and 'limit' for pagination. Omitting 'pages' entirely is correct.
+4. If a Read call fails, immediately retry using Bash({command: 'cat <filepath>'}) — do not repeat the identical failed call.
+5. After a tool error, always try a different approach. Never repeat the exact same tool call with the same parameters."
+
   save_state "litellm" "$model"
-  ok "Backend: $display — $model"
+  echo ""
+  bold "  ┌─ Session config ─────────────────────────────────┐"
+  echo -e "  │  Backend:   $display via LiteLLM (drop_params: true)  │"
+  echo -e "  │  Endpoint:  http://localhost:$LITELLM_PORT              │"
+  echo -e "  │  Model:     $model"
+  bold "  └───────────────────────────────────────────────────┘"
+  echo ""
   info "Launching Claude Code..."
   exec claude --model "$model"
 }
@@ -579,6 +756,7 @@ ${BOLD}Usage:${RESET} claude-controller [option]
   ${BOLD}--export${RESET}               Print env vars for sourcing into current shell
   ${BOLD}--profiles${RESET}             List curated model compatibility profiles
   ${BOLD}--resolve <model>${RESET}      Show full resolved profile for a model (dynamic + curated)
+  ${BOLD}--start-litellm${RESET}        Start the LiteLLM proxy (kills stale process if needed)
   ${BOLD}--setup-litellm${RESET}        Regenerate LiteLLM config (drop_params: true enforced)
   ${BOLD}--diagnose [model]${RESET}     Profile Ollama performance — identify why it is slow
   ${BOLD}--stop-litellm${RESET}         Stop the LiteLLM proxy
@@ -617,6 +795,7 @@ case "${1:-}" in
     show_resolve "$2"
     ;;
   --setup-litellm)     generate_litellm_config ;;
+  --start-litellm)     start_litellm ;;
   --stop-litellm)      stop_litellm ;;
   --diagnose)
     model="${2:-}"

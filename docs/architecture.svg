@@ -1,0 +1,72 @@
+<svg width="100%" viewBox="0 0 680 660" role="img" xmlns="http://www.w3.org/2000/svg">
+<title>claude-controller system architecture</title>
+<desc>System architecture showing claude-controller routing Claude Code to three backends: Anthropic native, Ollama local, and LiteLLM proxy, with session analysis tools below.</desc>
+<defs>
+<marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M2 1L8 5L2 9" fill="none" stroke="#888" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</marker>
+<style>
+.th{font:500 14px system-ui,sans-serif}
+.ts{font:400 12px system-ui,sans-serif}
+.arr{stroke:#aaa;stroke-width:1.5;fill:none}
+.c-purple rect{fill:#EEEDFE;stroke:#534AB7;stroke-width:0.5}
+.c-purple .th{fill:#3C3489}.c-purple .ts{fill:#534AB7}
+.c-teal rect{fill:#E1F5EE;stroke:#0F6E56;stroke-width:0.5}
+.c-teal .th{fill:#085041}.c-teal .ts{fill:#0F6E56}
+.c-amber rect{fill:#FAEEDA;stroke:#854F0B;stroke-width:0.5}
+.c-amber .th{fill:#633806}.c-amber .ts{fill:#854F0B}
+.c-green rect{fill:#EAF3DE;stroke:#3B6D11;stroke-width:0.5}
+.c-green .th{fill:#27500A}.c-green .ts{fill:#3B6D11}
+.c-coral rect{fill:#FAECE7;stroke:#993C1D;stroke-width:0.5}
+.c-coral .th{fill:#712B13}.c-coral .ts{fill:#993C1D}
+.c-blue rect{fill:#E6F1FB;stroke:#185FA5;stroke-width:0.5}
+.c-blue .th{fill:#0C447C}.c-blue .ts{fill:#185FA5}
+.c-pink rect{fill:#FBEAF0;stroke:#993556;stroke-width:0.5}
+.c-pink .th{fill:#72243E}.c-pink .ts{fill:#993556}
+.c-gray rect{fill:#F1EFE8;stroke:#5F5E5A;stroke-width:0.5}
+.c-gray .th{fill:#444441}.c-gray .ts{fill:#5F5E5A}
+</style>
+</defs>
+
+<g class="c-gray"><rect x="240" y="40" width="200" height="44" rx="8"/><text class="th" x="340" y="62" text-anchor="middle" dominant-baseline="central">user terminal</text></g>
+
+<line x1="340" y1="84" x2="340" y2="130" class="arr" marker-end="url(#arrow)"/>
+
+<g class="c-purple"><rect x="140" y="130" width="400" height="56" rx="8"/><text class="th" x="340" y="151" text-anchor="middle" dominant-baseline="central">claude-controller.sh</text><text class="ts" x="340" y="171" text-anchor="middle" dominant-baseline="central">backend picker · env sanitizer · pre-flight check</text></g>
+
+<line x1="230" y1="186" x2="170" y2="250" class="arr" marker-end="url(#arrow)"/>
+<line x1="450" y1="186" x2="510" y2="250" class="arr" marker-end="url(#arrow)"/>
+
+<g class="c-teal"><rect x="60" y="250" width="220" height="44" rx="8"/><text class="th" x="170" y="265" text-anchor="middle" dominant-baseline="central">ollama_resolver.py</text><text class="ts" x="170" y="283" text-anchor="middle" dominant-baseline="central">live facts · num_ctx · GPU profile</text></g>
+
+<g class="c-amber"><rect x="400" y="250" width="220" height="44" rx="8"/><text class="th" x="510" y="265" text-anchor="middle" dominant-baseline="central">model_profiles.json</text><text class="ts" x="510" y="283" text-anchor="middle" dominant-baseline="central">tool_compat · known_issues</text></g>
+
+<path d="M140,163 L44,163 L44,370" fill="none" class="arr" marker-end="url(#arrow)"/>
+<line x1="340" y1="294" x2="340" y2="370" class="arr" marker-end="url(#arrow)"/>
+<path d="M540,163 L636,163 L636,370" fill="none" class="arr" marker-end="url(#arrow)"/>
+
+<g class="c-green"><rect x="50" y="370" width="170" height="44" rx="8"/><text class="th" x="135" y="385" text-anchor="middle" dominant-baseline="central">Anthropic native</text><text class="ts" x="135" y="403" text-anchor="middle" dominant-baseline="central">claude login · no proxy</text></g>
+
+<g class="c-teal"><rect x="255" y="370" width="170" height="44" rx="8"/><text class="th" x="340" y="385" text-anchor="middle" dominant-baseline="central">Ollama local</text><text class="ts" x="340" y="403" text-anchor="middle" dominant-baseline="central">direct :11434 · pinned ctx</text></g>
+
+<g class="c-coral"><rect x="460" y="370" width="170" height="44" rx="8"/><text class="th" x="545" y="385" text-anchor="middle" dominant-baseline="central">LiteLLM proxy</text><text class="ts" x="545" y="403" text-anchor="middle" dominant-baseline="central">:11435 · drop_params:true</text></g>
+
+<line x1="135" y1="414" x2="235" y2="470" class="arr" marker-end="url(#arrow)"/>
+<line x1="340" y1="414" x2="340" y2="470" class="arr" marker-end="url(#arrow)"/>
+<line x1="545" y1="414" x2="445" y2="470" class="arr" marker-end="url(#arrow)"/>
+
+<g class="c-blue"><rect x="165" y="470" width="350" height="56" rx="8"/><text class="th" x="340" y="491" text-anchor="middle" dominant-baseline="central">Claude Code CLI</text><text class="ts" x="340" y="511" text-anchor="middle" dominant-baseline="central">agentic coding · JSONL session logs</text></g>
+
+<line x1="260" y1="526" x2="160" y2="580" class="arr" marker-end="url(#arrow)"/>
+<line x1="420" y1="526" x2="520" y2="580" class="arr" marker-end="url(#arrow)"/>
+
+<g class="c-pink"><rect x="70" y="580" width="180" height="44" rx="8"/><text class="th" x="160" y="595" text-anchor="middle" dominant-baseline="central">cc-health</text><text class="ts" x="160" y="613" text-anchor="middle" dominant-baseline="central">session quality · anomalies</text></g>
+
+<g class="c-pink"><rect x="430" y="580" width="180" height="44" rx="8"/><text class="th" x="520" y="595" text-anchor="middle" dominant-baseline="central">cc-diagnose</text><text class="ts" x="520" y="613" text-anchor="middle" dominant-baseline="central">VRAM · tok/s · GPU offload</text></g>
+
+<rect x="44" y="642" width="10" height="10" rx="2" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.5"/><text class="ts" x="60" y="651" fill="#534AB7">entry point</text>
+<rect x="148" y="642" width="10" height="10" rx="2" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.5"/><text class="ts" x="164" y="651" fill="#0F6E56">dynamic</text>
+<rect x="236" y="642" width="10" height="10" rx="2" fill="#FAEEDA" stroke="#854F0B" stroke-width="0.5"/><text class="ts" x="252" y="651" fill="#854F0B">curated</text>
+<rect x="316" y="642" width="10" height="10" rx="2" fill="#E6F1FB" stroke="#185FA5" stroke-width="0.5"/><text class="ts" x="332" y="651" fill="#185FA5">Claude Code</text>
+<rect x="424" y="642" width="10" height="10" rx="2" fill="#FBEAF0" stroke="#993556" stroke-width="0.5"/><text class="ts" x="440" y="651" fill="#993556">tooling</text>
+</svg>
