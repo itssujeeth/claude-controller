@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""
+cc-health — claude-controller post-session health checker
+Reads a Claude Code JSONL session file and produces a quality report.
+
+Usage:
+  cc-health <session.jsonl>   check a specific session file
+  cc-health                   auto-find most recent JSONL in ~/.claude/projects/
+  cc-health --last N          check last N sessions
+  cc-health --watch           watch for new sessions and auto-check (polls every 10s)
+
+Flags detected:
+  TOOL_LOOP        Same tool+params called 2+ times identically in a row
+  CONTEXT_CAP      All turns report identical input_tokens (fixed ceiling)
+  ZERO_OUTPUT      Session ended with no substantive end_turn text (>50 tokens)
+  RAW_XML          <function= or <tool_use leaked into plain text output
+  SYNTHETIC_ERROR  <synthetic> model injected (API call died before reaching model)
+  WRONG_PARAMS     Known bad param patterns (pages:"" on Read, ReadFile tool name, etc.)
+  ROLE_SWITCH      Model responded as a different assistant persona mid-session
+  CACHE_EFFICIENCY Low cache hit rate on a Claude model (non-Claude models skip this)
+"""
+
+import sys
+import json
+import os
+import glob
+import argparse
+from collections import Counter
+from pathlib import Path
+
+# ── ANSI ──────────────────────────────────────────────────────────────────────
+RED    = "\033[91m"
+YELLOW = "\033[93m"
+GREEN  = "\033[92m"
+CYAN   = "\033[96m"
+BOLD   = "\033[1m"
+DIM    = "\033[2m"
+RESET  = "\033[0m"
+
+def red(s):    return f"{RED}{s}{RESET}"
+def yellow(s): return f"{YELLOW}{s}{RESET}"
+def green(s):  return f"{GREEN}{s}{RESET}"
+def cyan(s):   return f"{CYAN}{s}{RESET}"
+def bold(s):   return f"{BOLD}{s}{RESET}"
+def dim(s):    return f"{DIM}{s}{RESET}"
+
+# ── Optional: pull compat profile from ollama_resolver if available ────────────
+def get_profile_note(model_name: str) -> str:
+    """
+    If ollama_resolver.py is in the same directory, use it to show
+    which profile tier matched (exact/family/architecture/unknown).
+    Returns a short string like '[profile: family:qwen3-coder, partial]'
+    or empty string if resolver not available.
+    """
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    resolver = os.path.join(script_dir, "ollama_resolver.py")
+    if not os.path.exists(resolver):
+        return ""
+    try:
+        import subprocess
+        result = subprocess.run(
+            [sys.executable, resolver, "resolve", model_name],
+            capture_output=True, text=True, timeout=5
+        )
+        if result.returncode != 0:
+            return ""
+        data = json.loads(result.stdout)
+        compat = data.get("tool_compat", "")
+        source = data.get("profile_source", "")
+        return f"[profile: {source}, {compat}]" if compat else ""
+    except Exception:
+        return ""
+
+# ── JSONL loader ──────────────────────────────────────────────────────────────
+def load_jsonl(path):
+    records = []
+    with open(path, "r", encoding="utf-8") as f:
+        for i, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError as e:
+                print(yellow(f"  ⚠ Line {i}: JSON parse error — {e}"))
+    return records
+
+# ── Find most recent JSONL ────────────────────────────────────────────────────
+def find_recent_jsonls(n=1):
+    search_paths = [
+        os.path.expanduser("~/.claude/projects/**/*.jsonl"),
+        os.path.expanduser("~/.config/claude/projects/**/*.jsonl"),
+    ]
+    files = []
+    for pattern in search_paths:
+        files.extend(glob.glob(pattern, recursive=True))
+    files.sort(key=os.path.getmtime, reverse=True)
+    return files[:n]
+
+# ── Extraction helpers ────────────────────────────────────────────────────────
+def extract_turns(records):
+    """Return assistant turns, deduped by uuid (guards against LiteLLM streaming duplicates)."""
+    seen_uuids = set()
+    turns = []
+    for r in records:
+        if r.get("type") != "assistant":
+            continue
+        uid = r.get("uuid", "")
+        if uid and uid in seen_uuids:
+            continue
+        seen_uuids.add(uid)
+        turns.append(r)
+    return turns
+
+def extract_tool_calls(turns):
+    calls = []
+    for turn in turns:
+        for block in turn.get("message", {}).get("content", []):
+            if block.get("type") == "tool_use":
+                calls.append({
+                    "tool": block.get("name", ""),
+                    "input": block.get("input", {}),
+                })
+    return calls
+
+def extract_text_outputs(turns):
+    texts = []
+    for turn in turns:
+        msg = turn.get("message", {})
+        if msg.get("stop_reason") != "end_turn":
+            continue
+        for block in msg.get("content", []):
+            if block.get("type") == "text":
+                texts.append(block.get("text", ""))
+    return texts
+
+def extract_usage(turns):
+    return [t.get("message", {}).get("usage", {}) for t in turns if t.get("message", {}).get("usage")]
+
+def extract_models(turns):
+    models = Counter()
+    for turn in turns:
+        m = turn.get("message", {}).get("model", "")
+        if m:
+            models[m] += 1
+    return models
+
+# ── Checks ────────────────────────────────────────────────────────────────────
+
+def check_synthetic_error(turns):
+    flags = []
+    for turn in turns:
+        m = turn.get("message", {}).get("model", "")
+        if "<synthetic>" in m or "synthetic" in m.lower():
+            flags.append(
+                "API call failed before reaching a model — <synthetic> error shell injected. "
+                "Check LiteLLM config: drop_params:true, correct API keys, port reachable."
+            )
+            break
+    return flags
+
+def check_context_cap(usages):
+    if len(usages) < 3:
+        return []
+    counts = [u.get("input_tokens", 0) for u in usages if u.get("input_tokens")]
+    if not counts:
+        return []
+    if len(set(counts)) == 1 and counts[0] > 0:
+        return [
+            f"Fixed input_tokens={counts[0]} on every turn — model or proxy is capping context. "
+            f"Conversation history is being truncated each turn. "
+            f"Fix: raise num_ctx in Ollama (ollama_resolver.py reads the real value from /api/show)."
+        ]
+    return []
+
+def check_tool_loop(tool_calls):
+    flags = []
+    if len(tool_calls) < 2:
+        return flags
+    prev = None
+    run = 1
+    for call in tool_calls:
+        sig = (call["tool"], json.dumps(call["input"], sort_keys=True))
+        if sig == prev:
+            run += 1
+            if run == 2:
+                flags.append(
+                    f"Tool loop: '{call['tool']}' called with identical params {run}+ times in a row. "
+                    f"Model is not adapting to repeated failures. "
+                    f"Params: {json.dumps(call['input'])[:120]}"
+                )
+        else:
+            run = 1
+        prev = sig
+    return flags
+
+def check_wrong_params(tool_calls):
+    flags = []
+    pages_empty = sum(1 for c in tool_calls if c["tool"] == "Read" and c["input"].get("pages") == "")
+    readfile    = sum(1 for c in tool_calls if c["tool"] == "ReadFile")
+    file_path   = sum(1 for c in tool_calls if c["tool"] == "Read" and "file_path" in c["input"] and "path" not in c["input"])
+
+    if pages_empty:
+        flags.append(
+            f"Bad param: Read tool called with pages=\"\" on {pages_empty} call(s). "
+            f"Invalid value — model should omit pages for plain files or use format like \"1-5\". "
+            f"This is the gpt-4o tool schema mismatch (session a7385301 pattern)."
+        )
+    if readfile:
+        flags.append(
+            f"Hallucinated tool: 'ReadFile' called {readfile} time(s) — does not exist in Claude Code. "
+            f"Correct tool is 'Read'. (qwen3-coder:latest pattern, session 84b1c5cc)"
+        )
+    if file_path:
+        flags.append(
+            f"Wrong param name: Read called with 'file_path' {file_path} time(s) — correct param is 'path'. "
+            f"Model is hallucinating parameter names. (qwen3-coder:latest pattern, session 84b1c5cc)"
+        )
+    return flags
+
+def check_raw_xml(texts):
+    flags = []
+    for text in texts:
+        if "<function=" in text or "<tool_use" in text:
+            snippet = text[:120].replace("\n", " ")
+            flags.append(
+                f"Raw XML/function-call syntax leaked into plain text: '{snippet}...' "
+                f"Model is partially trained on tool-call syntax but cannot execute it reliably."
+            )
+            break
+    return flags
+
+def check_zero_output(turns, texts):
+    if not turns:
+        return ["No assistant turns found — session may have failed immediately."]
+    end_turns = [t for t in turns if t.get("message", {}).get("stop_reason") == "end_turn"]
+    if not end_turns:
+        return [
+            "No end_turn responses — session never reached a conclusive answer. "
+            "All turns may have been tool_use or errors."
+        ]
+    total_output = sum(
+        t.get("message", {}).get("usage", {}).get("output_tokens", 0)
+        for t in end_turns
+    )
+    if total_output < 50:
+        return [
+            f"Effectively zero substantive output ({total_output} output tokens across all end_turns). "
+            f"Task was likely not completed."
+        ]
+    return []
+
+def check_role_switch(texts):
+    markers = [
+        "google drive", "salesforce", "i'm ready to help you with your",
+        "what would you like me to do with your files today",
+        "as your assistant", "i am your assistant",
+    ]
+    for text in texts:
+        tl = text.lower()
+        for m in markers:
+            if m in tl:
+                snippet = text[:120].replace("\n", " ")
+                return [
+                    f"Possible role-switch hallucination — model responded as a different assistant: "
+                    f"'{snippet}...' (trigger phrase: '{m}')"
+                ]
+    return []
+
+def check_cache_efficiency(usages, models):
+    if not usages:
+        return []
+    total_cache = sum(u.get("cache_read_input_tokens", 0) for u in usages)
+    total_input = sum(u.get("input_tokens", 0) for u in usages)
+    if total_input == 0:
+        return []
+    efficiency = total_cache / total_input * 100
+    is_claude = any("claude" in m.lower() for m in models)
+    if is_claude and len(usages) > 3 and efficiency < 50:
+        return [
+            f"Low cache efficiency ({efficiency:.1f}%) for a Claude model. "
+            f"Prompt structure may not be preserving cache-friendly prefixes."
+        ]
+    return []
+
+# ── Word wrap helper ──────────────────────────────────────────────────────────
+def wrap_print(text, indent="   ", width=79):
+    words = text.split()
+    line = indent
+    for w in words:
+        if len(line) + len(w) + 1 > width:
+            print(line)
+            line = indent + w
+        else:
+            line += (" " if line != indent else "") + w
+    if line.strip():
+        print(line)
+
+# ── Main analyser ─────────────────────────────────────────────────────────────
+def analyse(path):
+    path = Path(path)
+    if not path.exists():
+        print(red(f"File not found: {path}"))
+        return False
+
+    print(f"\n{bold('━' * 62)}")
+    print(f"{bold(cyan('cc-health'))} — {path.name}")
+    print(bold('━' * 62))
+
+    records    = load_jsonl(path)
+    turns      = extract_turns(records)
+    tool_calls = extract_tool_calls(turns)
+    texts      = extract_text_outputs(turns)
+    usages     = extract_usage(turns)
+    models     = extract_models(turns)
+
+    # ── Session metadata ──
+    first_ts     = next((r.get("timestamp", "") for r in records), "unknown")
+    total_input  = sum(u.get("input_tokens", 0) for u in usages)
+    total_output = sum(u.get("output_tokens", 0) for u in usages)
+    total_cache  = sum(u.get("cache_read_input_tokens", 0) for u in usages)
+    cache_pct    = (total_cache / total_input * 100) if total_input > 0 else 0
+    n_end_turns  = len([t for t in turns if t.get("message", {}).get("stop_reason") == "end_turn"])
+
+    print(f"\n{bold('Session')}: {path.stem}")
+    print(f"{bold('Date')}:    {first_ts[:19] if first_ts else 'unknown'}")
+
+    # Print models with optional profile note from ollama_resolver
+    for model_name, count in models.most_common():
+        profile_note = get_profile_note(model_name)
+        note_str = f"  {dim(profile_note)}" if profile_note else ""
+        print(f"{bold('Model')}:   {model_name} ×{count}{note_str}")
+
+    print(f"{bold('Turns')}:  {len(turns)} total | {n_end_turns} end_turn | {len(tool_calls)} tool calls")
+    print(f"{bold('Tokens')}: {total_input:,} in / {total_output:,} out | cache {cache_pct:.0f}%")
+
+    # ── Run all checks ──
+    checks = [
+        ("🔴 SYNTHETIC_ERROR",  check_synthetic_error(turns),             RED),
+        ("🔴 TOOL_LOOP",        check_tool_loop(tool_calls),               RED),
+        ("🔴 WRONG_PARAMS",     check_wrong_params(tool_calls),            RED),
+        ("🔴 RAW_XML",          check_raw_xml(texts),                      RED),
+        ("🔴 ZERO_OUTPUT",      check_zero_output(turns, texts),           RED),
+        ("🟡 ROLE_SWITCH",      check_role_switch(texts),                  YELLOW),
+        ("🟡 CONTEXT_CAP",      check_context_cap(usages),                 YELLOW),
+        ("🟡 CACHE_EFFICIENCY", check_cache_efficiency(usages, models),    YELLOW),
+    ]
+
+    print()
+    issues_found = False
+    for label, flags, colour in checks:
+        if not flags:
+            continue
+        issues_found = True
+        print(f"{colour}{BOLD}{label}{RESET}")
+        for f in flags:
+            wrap_print(f)
+        print()
+
+    if not issues_found:
+        print(green("✅  No issues detected — clean session."))
+    else:
+        print(dim("─" * 62))
+        n_red    = sum(1 for _, f, c in checks if f and c == RED)
+        n_yellow = sum(1 for _, f, c in checks if f and c == YELLOW)
+        parts = []
+        if n_red:    parts.append(red(f"{n_red} critical"))
+        if n_yellow: parts.append(yellow(f"{n_yellow} warning"))
+        print(f"Summary: {', '.join(parts)}")
+
+    print()
+    return not issues_found
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+def main():
+    parser = argparse.ArgumentParser(
+        description="cc-health: claude-controller post-session quality checker",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    parser.add_argument("file", nargs="?", help="Path to .jsonl session file")
+    parser.add_argument("--last", type=int, metavar="N", help="Check last N sessions (auto-discovered)")
+    parser.add_argument("--watch", action="store_true", help="Watch for new sessions and auto-check")
+    args = parser.parse_args()
+
+    if args.watch:
+        import time
+        print(cyan("Watching for new Claude Code sessions... (Ctrl+C to stop)"))
+        seen = set(find_recent_jsonls(50))
+        while True:
+            time.sleep(10)
+            current = set(find_recent_jsonls(50))
+            for f in sorted(current - seen, key=os.path.getmtime):
+                analyse(f)
+            seen = current
+        return
+
+    if args.last:
+        files = find_recent_jsonls(args.last)
+        if not files:
+            print(yellow("No JSONL session files found in ~/.claude/projects/"))
+            sys.exit(1)
+        for f in files:
+            analyse(f)
+        return
+
+    if args.file:
+        sys.exit(0 if analyse(args.file) else 1)
+
+    # Auto-find most recent
+    files = find_recent_jsonls(1)
+    if not files:
+        print(yellow("No JSONL session files found. Pass a path explicitly: cc-health <session.jsonl>"))
+        sys.exit(1)
+    sys.exit(0 if analyse(files[0]) else 1)
+
+if __name__ == "__main__":
+    main()

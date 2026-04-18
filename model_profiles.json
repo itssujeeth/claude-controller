@@ -1,0 +1,181 @@
+{
+  "_design": {
+    "philosophy": "This file contains ONLY curated knowledge that cannot be discovered dynamically: tool_compat ratings, known_issues from observed session behavior, and human notes. It does NOT store num_ctx, parameter_size, or quantization — those are read live from the Ollama API (/api/show) or from LiteLLM at runtime.",
+    "lookup_order": [
+      "1. Exact match on full model name (e.g. 'qwen3-coder:latest')",
+      "2. Family prefix match in 'families' (e.g. 'qwen3-coder' matches 'qwen3-coder:30b')",
+      "3. Architecture match in 'architectures' (e.g. 'qwen3' from ollama model_info general.architecture)",
+      "4. 'unknown' fallback — warn user, proceed with conservative defaults"
+    ],
+    "tool_compat_levels": {
+      "native":  "Full Claude Code tool protocol support. No known issues.",
+      "partial": "Works for most tasks. Known issues shown as warnings before launch.",
+      "broken":  "Fundamental tool-calling incompatibilities. User must type 'yes' to proceed."
+    }
+  },
+
+  "exact": {
+    "qwen3-coder:latest": {
+      "tool_compat": "broken",
+      "known_issues": [
+        "tool_name_hallucination: Calls 'ReadFile' instead of 'Read' — non-existent tool in Claude Code.",
+        "param_name_hallucination: Uses 'file_path' instead of 'path' on the Read tool.",
+        "wrong_file_targeting: Reads wrong files (README.md, example.txt) when asked for a specific file.",
+        "role_switch_hallucination: Spontaneously switches persona mid-session (e.g. becomes a Google Drive assistant).",
+        "raw_xml_leakage: Emits <function=mcp__ide__getDiagnostics> as literal plain text.",
+        "context_truncation: Reports fixed input_tokens=32768 every turn — history is lost each call.",
+        "skill_misfire: Invokes unrelated skills (e.g. loop skill) on simple requests."
+      ],
+      "notes": "The :latest tag pins to a version with unreliable tool calling. Prefer :30b or larger with an explicit tag.",
+      "session_evidence": ["84b1c5cc"]
+    },
+
+    "gpt-4o": {
+      "tool_compat": "partial",
+      "known_issues": [
+        "pages_param_empty_string: Always emits pages:\"\" on Read tool calls — triggers a validation error every time. Never self-corrects across 5 retries.",
+        "no_tool_fallback: After repeated identical tool errors, never pivots to Bash or an alternative tool.",
+        "incorrect_blame: On failure, blames the user's filesystem rather than its own broken tool call.",
+        "no_cache_support: No Anthropic-style prompt caching — full context re-processed every turn."
+      ],
+      "notes": "Avoid file-reading workflows until the pages param workaround is confirmed. Better for non-agentic tasks.",
+      "session_evidence": ["a7385301"]
+    },
+
+    "gpt-4o-mini": {
+      "tool_compat": "partial",
+      "known_issues": [
+        "pages_param_empty_string: Inherits the same Read tool pages:\"\" issue as gpt-4o.",
+        "no_cache_support: No Anthropic-style prompt caching."
+      ],
+      "notes": "Cheaper than gpt-4o but carries the same tool compat issues.",
+      "session_evidence": []
+    },
+
+    "gemini-2.0-flash": {
+      "tool_compat": "partial",
+      "known_issues": [
+        "context_management_unsupported: Rejects Claude Code's context_management param with HTTP 400 unless drop_params:true is set. claude-controller enforces this automatically.",
+        "rate_limit_risk: Prepaid credits can deplete mid-session on heavy agentic use.",
+        "no_cache_support: No Anthropic-style prompt caching."
+      ],
+      "notes": "Fast and cheap. drop_params:true is enforced automatically by claude-controller.",
+      "session_evidence": ["2e393533"]
+    },
+
+    "gemini-2.5-pro": {
+      "tool_compat": "partial",
+      "known_issues": [
+        "context_management_unsupported: Same as gemini-2.0-flash — requires drop_params:true. Enforced automatically.",
+        "no_cache_support: No Anthropic-style prompt caching."
+      ],
+      "notes": "Strong reasoning. drop_params:true enforced automatically.",
+      "session_evidence": []
+    }
+  },
+
+  "families": {
+    "claude": {
+      "tool_compat": "native",
+      "known_issues": [],
+      "notes": "All Claude models have native tool protocol support and prompt caching.",
+      "session_evidence": ["97299b69"]
+    },
+
+    "qwen3-coder": {
+      "tool_compat": "partial",
+      "known_issues": [
+        "context_truncation_risk: Default num_ctx in Ollama is often very low. claude-controller reads the real value from ollama show and sets it automatically.",
+        "no_cache_support: No Anthropic-style prompt caching."
+      ],
+      "notes": "Use :30b or larger for Claude Code sessions. Always prefer explicit version tags over :latest.",
+      "session_evidence": ["84b1c5cc"]
+    },
+
+    "qwen2.5-coder": {
+      "tool_compat": "partial",
+      "known_issues": [
+        "no_cache_support: No Anthropic-style prompt caching."
+      ],
+      "notes": "Solid coding family. 32B fits an RTX 3090 at Q4.",
+      "session_evidence": []
+    },
+
+    "devstral": {
+      "tool_compat": "partial",
+      "known_issues": [
+        "no_cache_support: No Anthropic-style prompt caching."
+      ],
+      "notes": "Good agentic coding model. Recommended for local Claude Code sessions on RTX 3090.",
+      "session_evidence": []
+    },
+
+    "llama3": {
+      "tool_compat": "partial",
+      "known_issues": [
+        "tool_call_reliability: Inconsistent tool-calling in Claude Code — depends heavily on quantization level.",
+        "no_cache_support: No Anthropic-style prompt caching."
+      ],
+      "notes": "Q4_K_M or higher recommended. Test with --test flag before real sessions.",
+      "session_evidence": []
+    },
+
+    "mistral": {
+      "tool_compat": "partial",
+      "known_issues": [
+        "no_cache_support: No Anthropic-style prompt caching."
+      ],
+      "notes": "Generally decent tool calling. Mistral-Nemo and larger variants preferred.",
+      "session_evidence": []
+    },
+
+    "phi": {
+      "tool_compat": "partial",
+      "known_issues": [
+        "small_context_risk: Phi models often default to very small context windows (2K-4K). claude-controller reads the real value from ollama show.",
+        "no_cache_support: No Anthropic-style prompt caching."
+      ],
+      "notes": "Small models — better for quick tasks than multi-file agentic work.",
+      "session_evidence": []
+    },
+
+    "gemma": {
+      "tool_compat": "partial",
+      "known_issues": [
+        "tool_call_inconsistency: Variable tool-calling reliability across Gemma versions.",
+        "no_cache_support: No Anthropic-style prompt caching."
+      ],
+      "notes": "Gemma 3 variants are more reliable than earlier versions for tool use.",
+      "session_evidence": []
+    }
+  },
+
+  "architectures": {
+    "qwen3": {
+      "tool_compat": "partial",
+      "known_issues": [
+        "context_truncation_risk: Qwen3 architecture often loads with low default num_ctx — always read from ollama show."
+      ],
+      "notes": "Qwen3 architecture fallback when no family name match is found."
+    },
+    "llama": {
+      "tool_compat": "partial",
+      "known_issues": [],
+      "notes": "Llama architecture fallback."
+    },
+    "mistral": {
+      "tool_compat": "partial",
+      "known_issues": [],
+      "notes": "Mistral architecture fallback."
+    }
+  },
+
+  "unknown": {
+    "tool_compat": "partial",
+    "known_issues": [
+      "unverified: No compatibility profile found for this model. Tool-calling behavior is untested with Claude Code.",
+      "context_window_unknown: num_ctx will be read from ollama show — verify it is adequate (32K+ recommended for agentic tasks)."
+    ],
+    "notes": "No profile found. Proceed with caution. Run cc-health after your session and consider adding a profile entry."
+  }
+}

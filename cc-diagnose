@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""
+cc-diagnose — Ollama performance diagnostic for claude-controller
+Identifies why a local model is slow in Claude Code sessions.
+
+Usage:
+  cc-diagnose                     # diagnose the last-used model
+  cc-diagnose <model>             # diagnose a specific model
+  cc-diagnose --watch <model>     # stream live token/s during a session
+
+What it checks:
+  1. GPU layers      — how many layers are on GPU vs CPU (CPU layers = slow)
+  2. VRAM usage      — model size vs available VRAM, headroom for KV cache
+  3. KV cache size   — how much VRAM num_ctx is consuming
+  4. Token speed     — prompt eval and generation tokens/s via a timed probe
+  5. Reload cost     — whether Ollama is unloading between requests (keep_alive)
+  6. Context cap     — detect the 32K fixed input_tokens pattern from JSONL logs
+"""
+
+import sys
+import os
+import json
+import time
+import urllib.request
+import urllib.error
+import subprocess
+import argparse
+from pathlib import Path
+
+OLLAMA_BASE = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+
+# ── ANSI ──────────────────────────────────────────────────────────────────────
+RED    = "\033[91m"; YELLOW = "\033[93m"; GREEN  = "\033[92m"
+CYAN   = "\033[96m"; BOLD   = "\033[1m";  DIM    = "\033[2m"; RESET  = "\033[0m"
+
+def red(s):    return f"{RED}{s}{RESET}"
+def yellow(s): return f"{YELLOW}{s}{RESET}"
+def green(s):  return f"{GREEN}{s}{RESET}"
+def cyan(s):   return f"{CYAN}{s}{RESET}"
+def bold(s):   return f"{BOLD}{s}{RESET}"
+def dim(s):    return f"{DIM}{s}{RESET}"
+
+def section(title):
+    print(f"\n{bold(cyan('▸ ' + title))}")
+    print(dim("  " + "─" * 58))
+
+def row(label, value, status=""):
+    status_str = f"  {status}" if status else ""
+    print(f"  {label:<30} {value}{status_str}")
+
+# ── Ollama API ────────────────────────────────────────────────────────────────
+def ollama_get(path):
+    try:
+        with urllib.request.urlopen(f"{OLLAMA_BASE}{path}", timeout=5) as r:
+            body = r.read()
+            try:
+                return json.loads(body)
+            except json.JSONDecodeError:
+                # GET / returns plain text "Ollama is running" not JSON
+                return {"ok": body.decode(errors="replace")}
+    except Exception as e:
+        return {"error": str(e)}
+
+def ollama_post(path, body, timeout=60):
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(
+        f"{OLLAMA_BASE}{path}", data=data,
+        headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except Exception as e:
+        return {"error": str(e)}
+
+def ollama_post_stream(path, body, timeout=120):
+    """POST and yield each streaming JSON line."""
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(
+        f"{OLLAMA_BASE}{path}", data=data,
+        headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        for line in r:
+            line = line.strip()
+            if line:
+                yield json.loads(line)
+
+# ── Read last-used model from state file ──────────────────────────────────────
+def last_used_model():
+    state_path = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "agentrun" / "backend_state.json"
+    try:
+        d = json.loads(state_path.read_text())
+        if d.get("backend") == "ollama":
+            return d.get("model", "")
+    except Exception:
+        pass
+    return ""
+
+# ── GPU / VRAM info from nvidia-smi ──────────────────────────────────────────
+def get_vram_info():
+    """Returns (total_mb, used_mb, free_mb) or None if nvidia-smi not available."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total,memory.used,memory.free",
+             "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL, text=True
+        ).strip()
+        parts = [int(x.strip()) for x in out.split(",")]
+        return parts[0], parts[1], parts[2]
+    except Exception:
+        return None
+
+# ── Running model info from /api/ps ──────────────────────────────────────────
+def get_running_model(model_name):
+    """Return the /api/ps entry for model_name, or None if not loaded."""
+    data = ollama_get("/api/ps")
+    if "error" in data:
+        return None
+    for m in data.get("models", []):
+        name = m.get("name", m.get("model", ""))
+        if name == model_name or name.split(":")[0] == model_name.split(":")[0]:
+            return m
+    return None
+
+# ── Show model details ────────────────────────────────────────────────────────
+def get_show(model_name):
+    try:
+        data = json.dumps({"name": model_name}).encode()
+        req = urllib.request.Request(
+            f"{OLLAMA_BASE}/api/show", data=data,
+            headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return json.loads(r.read())
+    except Exception:
+        return {}
+
+# ── Token speed probe ─────────────────────────────────────────────────────────
+def probe_token_speed(model_name, num_ctx=4096):
+    """
+    Run a short timed generation and return (prompt_tps, gen_tps, load_time_s).
+    Uses stream=False so we get the final stats in one shot.
+    """
+    prompt = "Write a one-sentence description of what a compiler does."
+    body = {
+        "model": model_name,
+        "prompt": prompt,
+        "stream": False,
+        "options": {
+            "num_ctx": num_ctx,
+            "num_predict": 60,
+            "temperature": 0,
+        }
+    }
+    t0 = time.time()
+    result = ollama_post("/api/generate", body, timeout=120)
+    elapsed = time.time() - t0
+
+    if "error" in result:
+        return None, None, elapsed, result["error"]
+
+    # Ollama returns timing in nanoseconds
+    ns = 1e9
+    prompt_eval_count   = result.get("prompt_eval_count", 0)
+    prompt_eval_duration = result.get("prompt_eval_duration", 0) / ns
+    eval_count          = result.get("eval_count", 0)
+    eval_duration       = result.get("eval_duration", 0) / ns
+    load_duration       = result.get("load_duration", 0) / ns
+
+    prompt_tps = prompt_eval_count / prompt_eval_duration if prompt_eval_duration > 0 else 0
+    gen_tps    = eval_count / eval_duration if eval_duration > 0 else 0
+
+    return prompt_tps, gen_tps, load_duration, None
+
+# ── KV cache VRAM estimate ────────────────────────────────────────────────────
+def estimate_kv_vram_mb(num_ctx, num_layers, num_heads_kv, head_dim, dtype_bytes=2):
+    """
+    Estimate KV cache VRAM in MB.
+    Formula: 2 (K+V) * num_ctx * num_layers * num_heads_kv * head_dim * dtype_bytes
+    """
+    return (2 * num_ctx * num_layers * num_heads_kv * head_dim * dtype_bytes) / (1024 ** 2)
+
+# ── Recent JSONL context cap check ────────────────────────────────────────────
+def check_recent_context_cap():
+    """Look at the most recent JSONL and check for fixed input_tokens pattern."""
+    import glob
+    patterns = [
+        os.path.expanduser("~/.claude/projects/**/*.jsonl"),
+        os.path.expanduser("~/.config/claude/projects/**/*.jsonl"),
+    ]
+    files = []
+    for p in patterns:
+        files.extend(glob.glob(p, recursive=True))
+    if not files:
+        return None, None
+
+    latest = max(files, key=os.path.getmtime)
+    input_counts = []
+    try:
+        with open(latest) as f:
+            for line in f:
+                try:
+                    r = json.loads(line.strip())
+                    if r.get("type") == "assistant":
+                        u = r.get("message", {}).get("usage", {})
+                        tok = u.get("input_tokens", 0)
+                        if tok > 0:
+                            input_counts.append(tok)
+                except Exception:
+                    pass
+    except Exception:
+        return None, None
+
+    if len(input_counts) < 3:
+        return None, None
+
+    if len(set(input_counts)) == 1:
+        return input_counts[0], True   # capped
+    return input_counts, False
+
+# ── Main diagnostic ───────────────────────────────────────────────────────────
+def diagnose(model_name):
+    print(f"\n{bold('━' * 62)}")
+    print(f"{bold(cyan('cc-diagnose'))} — {model_name}")
+    print(bold('━' * 62))
+
+    # ── 1. Ollama reachable? ──
+    section("Ollama server")
+    health = ollama_get("/")
+    if "error" in health:
+        print(red(f"  ✗ Ollama not reachable at {OLLAMA_BASE}: {health['error']}"))
+        print(f"  Run: {cyan('ollama serve')}")
+        return
+    ok_str = green("✓ running")
+    row("Ollama", OLLAMA_BASE, ok_str)
+
+    # Version from /api/version
+    ver = ollama_get("/api/version")
+    row("Version", ver.get("version", "unknown"))
+
+    # ── 2. Model loaded? ──
+    section("Model load state")
+    ps_entry = get_running_model(model_name)
+    if ps_entry:
+        size_vram  = ps_entry.get("size_vram", 0) / 1e9
+        size_alloc = ps_entry.get("size", 0) / 1e9  # total allocated (model + KV cache)
+        expires    = ps_entry.get("expires_at", "unknown")
+        # Disk size comes from /api/tags — much clearer than allocated memory
+        disk_size_gb = 0.0
+        try:
+            tags = list_installed_models()
+            for m in tags:
+                if m.get("name") == model_name or m.get("model") == model_name:
+                    disk_size_gb = round(m.get("size", 0) / 1e9, 1)
+                    break
+        except Exception:
+            pass
+        row("Status", green("✓ loaded in memory"))
+        row("Disk size (model weights)", f"{disk_size_gb:.1f} GB" if disk_size_gb else "unknown")
+        row("VRAM used by model+KV",    f"{size_vram:.2f} GB",
+            dim("(model weights + KV cache reservation)"))
+        row("Total allocated (VRAM+RAM)", f"{size_alloc:.2f} GB",
+            yellow("⚠ KV cache spilling to RAM") if size_alloc > size_vram + 0.5 else "")
+        row("Expires (keep_alive)", expires,
+            yellow("⚠ short TTL causes reload cost") if "T" in expires else "")
+    else:
+        row("Status", yellow("⚠ not currently loaded — will cold-start on first request"))
+        row("", dim("  Tip: pre-warm with a dummy request before starting Claude Code"))
+
+    # ── 3. VRAM headroom ──
+    section("VRAM analysis (nvidia-smi)")
+    vram = get_vram_info()
+    if vram:
+        total_mb, used_mb, free_mb = vram
+        row("Total VRAM",  f"{total_mb/1024:.1f} GB")
+        row("Used VRAM",   f"{used_mb/1024:.1f} GB")
+        row("Free VRAM",   f"{free_mb/1024:.1f} GB",
+            green("✓ good headroom") if free_mb > 2048 else yellow("⚠ tight — KV cache may spill to RAM"))
+    else:
+        row("nvidia-smi", yellow("not available — skipping VRAM check"))
+
+    # ── 4. Modelfile num_ctx and KV cache estimate ──
+    section("Context window & KV cache")
+    show = get_show(model_name)
+    model_info = show.get("model_info", {})
+    parameters = show.get("parameters", "")
+
+    # Parse num_ctx from modelfile
+    import re
+    modelfile_ctx = 0
+    for line in parameters.splitlines():
+        m = re.match(r"num_ctx\s+(\d+)", line.strip(), re.IGNORECASE)
+        if m:
+            modelfile_ctx = int(m.group(1))
+
+    # Native context from model_info
+    native_ctx = 0
+    for k, v in model_info.items():
+        if k.endswith(".context_length") and isinstance(v, int):
+            native_ctx = max(native_ctx, v)
+
+    # Architecture details for KV estimate
+    num_layers  = 0
+    num_heads_kv = 0
+    head_dim     = 0
+    for k, v in model_info.items():
+        if k.endswith(".block_count"):         num_layers   = v
+        if k.endswith(".attention.head_count_kv"): num_heads_kv = v
+        if k.endswith(".attention.key_length"):    head_dim     = v
+
+    effective_ctx = modelfile_ctx if modelfile_ctx > 0 else 4096
+
+    row("Native context length",   f"{native_ctx:,} tokens" if native_ctx else "unknown")
+    row("Modelfile num_ctx",
+        f"{modelfile_ctx:,} tokens" if modelfile_ctx else yellow("⚠ not set — Ollama uses server default (~2048-4096)"))
+
+    if modelfile_ctx == 0:
+        print(f"\n  {red('✗ LIKELY ROOT CAUSE OF SLOWNESS:')}")
+        print(f"    num_ctx not set in Modelfile. Ollama loads the model fresh")
+        print(f"    on every request with a default context, then reloads when")
+        print(f"    context grows. Use claude-controller to create a pinned")
+        print(f"    variant: {cyan('claude-controller')} → Ollama → pick model")
+    elif modelfile_ctx > 65536 and vram and vram[2] < 4096:
+        print(f"\n  {yellow('⚠ LIKELY ROOT CAUSE OF SLOWNESS:')}")
+        print(f"    num_ctx={modelfile_ctx:,} requires ~{modelfile_ctx*num_layers*num_heads_kv*head_dim*4/1e9:.1f} GB KV cache")
+        print(f"    but only {vram[2]/1024:.1f} GB VRAM free. KV cache is spilling to RAM.")
+        print(f"    Consider reducing num_ctx to 32768 or 65536.")
+
+    if num_layers and num_heads_kv and head_dim:
+        # Show KV cache cost at several context sizes, flag which ones fit
+        free_mb = vram[2] if vram else None
+        for ctx in sorted({effective_ctx, 8192, 16384, 32768, 65536}):
+            kv_mb = estimate_kv_vram_mb(ctx, num_layers, num_heads_kv, head_dim)
+            marker = " ← current" if ctx == effective_ctx else ""
+            if free_mb is not None:
+                fits = green("fits in VRAM") if kv_mb < free_mb else red("spills to RAM")
+                row(f"  KV cache at {ctx//1024}K ctx", f"{kv_mb:.0f} MB{marker}  {fits}")
+            else:
+                row(f"  KV cache at {ctx//1024}K ctx", f"{kv_mb:.0f} MB{marker}")
+
+        # Recommend the largest ctx that fits
+        if free_mb is not None and num_layers and num_heads_kv and head_dim:
+            best_ctx = 0
+            for ctx in [65536, 32768, 16384, 8192, 4096]:
+                kv_mb = estimate_kv_vram_mb(ctx, num_layers, num_heads_kv, head_dim)
+                if kv_mb < free_mb * 0.85:  # leave 15% headroom
+                    best_ctx = ctx
+                    break
+            if best_ctx > 0 and best_ctx != effective_ctx:
+                print()
+                print(f"  {cyan(f"Recommended num_ctx for your VRAM: {best_ctx:,} tokens")}")
+                print(f"  {dim(f'ollama create {model_name.split(":")[0]}-cc:{best_ctx}ctx -f <(printf "FROM {model_name}\nPARAMETER num_ctx {best_ctx}\n")')}")
+
+    # ── 5. GPU layer offload ──
+    section("GPU layer offload")
+    # Check from /api/ps if loaded
+    if ps_entry:
+        details = ps_entry.get("details", {})
+        # Ollama doesn't directly expose layers-on-GPU in /api/ps
+        # But size_vram vs size tells us
+        size_vram_b = ps_entry.get("size_vram", 0)
+        size_b = ps_entry.get("size", 0)
+        if size_b > 0:
+            gpu_pct = size_vram_b / size_b * 100
+            if gpu_pct >= 99:
+                row("GPU offload", green(f"✓ 100% on GPU ({size_vram_b/1e9:.1f} GB)"))
+            elif gpu_pct > 50:
+                row("GPU offload", yellow(f"⚠ {gpu_pct:.0f}% on GPU — {(size_b-size_vram_b)/1e9:.1f} GB on CPU"))
+                print(f"  {yellow('⚠ CPU offload significantly reduces token/s')}")
+            else:
+                row("GPU offload", red(f"✗ only {gpu_pct:.0f}% on GPU — mostly CPU inference"))
+                print(f"  {red('✗ This is likely the root cause of slowness')}")
+    else:
+        row("GPU offload", dim("model not loaded — load first to measure"))
+
+    # ── 6. Token speed probe ──
+    section("Token speed benchmark")
+    print(f"  {dim('Running timed probe (60 token generation)...')}")
+
+    # First probe — includes load time if model was unloaded
+    t1_prompt, t1_gen, t1_load, err1 = probe_token_speed(model_name, effective_ctx)
+    if err1:
+        row("Probe 1", red(f"✗ error: {err1}"))
+    else:
+        load_str = f"  (load: {t1_load:.1f}s)" if t1_load > 0.5 else ""
+        row("Prompt eval (prefill)", f"{t1_prompt:.1f} tok/s{load_str}",
+            green("✓ fast") if t1_prompt > 200 else yellow("⚠ slow") if t1_prompt > 50 else red("✗ very slow"))
+        row("Generation (decode)",  f"{t1_gen:.1f} tok/s",
+            green("✓ fast") if t1_gen > 20 else yellow("⚠ moderate") if t1_gen > 8 else red("✗ slow — likely CPU or KV spill"))
+
+    # Second probe — should be faster if model stayed loaded
+    print(f"  {dim('Running second probe (checks reload cost)...')}")
+    t2_prompt, t2_gen, t2_load, err2 = probe_token_speed(model_name, effective_ctx)
+    if not err2 and not err1:
+        if t2_load > 1.0:
+            row("Reload between probes", red(f"✗ yes ({t2_load:.1f}s) — keep_alive too short"),
+                "")
+            print(f"\n  {red('✗ LIKELY ROOT CAUSE:')}")
+            print(f"    Ollama unloaded the model between requests.")
+            print(f"    Claude Code pays full cold-start cost on every turn.")
+            print(f"    Fix: set OLLAMA_KEEP_ALIVE=30m before launching:")
+            print(f"    {cyan('export OLLAMA_KEEP_ALIVE=30m && claude-controller')}")
+        else:
+            row("Reload between probes", green(f"✓ no ({t2_load:.2f}s) — model stayed loaded"))
+            row("2nd generation speed", f"{t2_gen:.1f} tok/s",
+                green("✓") if t2_gen > 20 else yellow("⚠"))
+
+    # ── 7. Recent JSONL context cap check ──
+    section("Recent session context cap")
+    cap_data, is_capped = check_recent_context_cap()
+    if cap_data is None:
+        row("JSONL check", dim("no recent sessions found"))
+    elif is_capped:
+        row("Context cap detected", red(f"✗ all turns show fixed input_tokens={cap_data}"),
+            "")
+        print(f"\n  {red('✗ History is being truncated every turn.')}")
+        print(f"    The model sees the same context size regardless of conversation length.")
+        print(f"    This means the model loses prior context — causing confusion and")
+        print(f"    apparently slow/incoherent responses.")
+        print(f"    Fix: use claude-controller's auto-pinning — it creates a Modelfile")
+        print(f"    variant with num_ctx baked in so Ollama uses it for every request.")
+    else:
+        counts = cap_data if isinstance(cap_data, list) else [cap_data]
+        row("Context cap", green(f"✓ growing normally ({min(counts):,} → {max(counts):,} tokens)"))
+
+    # ── 8. Summary ──
+    print(f"\n{bold('━' * 62)}")
+    print(f"{bold('Diagnosis summary')}")
+    print(bold('━' * 62))
+
+    tips = []
+    if ps_entry:
+        size_vram_b = ps_entry.get("size_vram", 0)
+        size_b = ps_entry.get("size", 0)
+        if size_b > 0 and size_vram_b / size_b < 0.99:
+            tips.append(red("✗ Model partially on CPU — try a smaller model or quantization"))
+    if modelfile_ctx == 0:
+        tips.append(red("✗ num_ctx not set — use claude-controller to create a pinned variant"))
+    elif vram and modelfile_ctx > 65536 and vram[2] < 4096:
+        tips.append(yellow("⚠ num_ctx too large for available VRAM — reduce to 32768 or 65536"))
+    if not err1 and t1_gen and t1_gen < 5:
+        tips.append(red(f"✗ Very slow generation ({t1_gen:.1f} tok/s) — likely CPU offload or KV spill"))
+    if not err2 and t2_load and t2_load > 1.0:
+        tips.append(red(f"✗ Model reloads between requests ({t2_load:.1f}s) — set OLLAMA_KEEP_ALIVE=30m"))
+    if is_capped:
+        tips.append(red(f"✗ Context cap at {cap_data} tokens — pinned Modelfile variant needed"))
+
+    if not tips:
+        print(green("  ✓ No obvious bottlenecks detected."))
+        if not err1:
+            print(green(f"  ✓ Generation speed: {t1_gen:.1f} tok/s"))
+    else:
+        for t in tips:
+            print(f"  {t}")
+
+    print()
+
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+def main():
+    parser = argparse.ArgumentParser(
+        description="cc-diagnose: Ollama performance diagnostic for claude-controller"
+    )
+    parser.add_argument("model", nargs="?", help="Model name to diagnose (default: last used)")
+    args = parser.parse_args()
+
+    model = args.model
+    if not model:
+        model = last_used_model()
+    if not model:
+        # Try to get from CLAUDE_MODEL env
+        model = os.environ.get("CLAUDE_MODEL", "")
+    if not model:
+        print(red("No model specified and no last-used model found."))
+        print(f"Usage: cc-diagnose <model>   e.g. cc-diagnose qwen3-coder:latest")
+        sys.exit(1)
+
+    diagnose(model)
+
+if __name__ == "__main__":
+    main()

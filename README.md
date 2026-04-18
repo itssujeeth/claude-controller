@@ -1,243 +1,166 @@
 # claude-controller
 
-A single command that lets you switch Claude Code between different AI backends and launches it automatically. No manual env var juggling, no separate terminal windows.
+A backend/model switcher for [Claude Code](https://docs.anthropic.com/en/docs/claude-code). One command picks your backend, sets the right environment, and launches Claude Code — no manual `export` juggling.
 
----
+## Files
 
-## What it does
-
-```
-claude-controller
-  → pick backend (Ollama / Anthropic / OpenAI / Gemini)
-  → pick model
-  → starts LiteLLM proxy if needed
-  → launches Claude Code
-```
-
-That's it. One command.
-
----
-
-## Supported backends
-
-| Backend | How it connects | API key needed |
-|---------|----------------|----------------|
-| Ollama (local) | Direct to `localhost:11434` | No — free |
-| Anthropic API | Direct to Anthropic | Uses `claude login` session |
-| OpenAI via LiteLLM | LiteLLM proxy → OpenAI | Yes — `OPENAI_API_KEY` |
-| Gemini via LiteLLM | LiteLLM proxy → Gemini | Yes — `GEMINI_API_KEY` |
-
----
-
-## Requirements
-
-- Ubuntu 22.04+ (tested on 24.04)
-- [Claude Code CLI](https://claude.ai/install) installed
-- [Ollama](https://ollama.com) running as a systemd service (for local backend)
-- Python 3.x, `curl`, `nc` (netcat), `lsof`
-- For OpenAI/Gemini: LiteLLM with proxy support
-
----
+| File | Purpose |
+|---|---|
+| `claude-controller.sh` | Main entry point — interactive picker and backend switcher |
+| `ollama_resolver.py` | Queries the Ollama API live for installed models, real `num_ctx`, architecture |
+| `model_profiles.json` | Curated knowledge: `tool_compat` ratings and `known_issues` from real session data |
+| `cc-health` | Post-session JSONL analyser — detects tool loops, hallucinations, bad params |
 
 ## Installation
 
-### 1. Copy the script
 ```bash
-cp claude-controller.sh ~/workouts/claude-wrapper/
-chmod +x ~/workouts/claude-wrapper/claude-controller.sh
-ln -sf ~/workouts/claude-wrapper/claude-controller.sh ~/.local/bin/claude-controller
+# Clone or copy all four files into the same directory
+chmod +x claude-controller.sh cc-health
+
+# Optional: add to PATH
+ln -sf "$(pwd)/claude-controller.sh" ~/.local/bin/claude-controller
+ln -sf "$(pwd)/cc-health"            ~/.local/bin/cc-health
 ```
 
-### 2. Ensure `~/.local/bin` is on your PATH
-```bash
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
-source ~/.bashrc
-```
+**Prerequisites:** Claude Code CLI, Python 3, Ollama (for local backend), `nc`/`ss`/`lsof`
 
-### 3. Install LiteLLM (for OpenAI and Gemini backends)
+For OpenAI or Gemini backends, also install LiteLLM:
+
 ```bash
 pip install 'litellm[proxy]' --break-system-packages
 ```
 
-### 4. Generate the LiteLLM config
+## Usage
+
+```bash
+claude-controller          # interactive picker → launches Claude Code
+claude-controller --status # show active backend, model, compat profile
+claude-controller --resolve qwen3-coder:30b  # full resolved profile (dynamic + curated)
+claude-controller --profiles               # list all curated profiles
+claude-controller --setup-litellm         # regenerate LiteLLM config
+claude-controller --stop-litellm          # stop LiteLLM proxy
+```
+
+## API keys
+
+```bash
+mkdir -p ~/.config/switchmodel
+cat >> ~/.config/switchmodel/keys.env <<EOF
+OPENAI_API_KEY=sk-...
+GEMINI_API_KEY=...
+EOF
+chmod 600 ~/.config/switchmodel/keys.env
+```
+
+Claude Code's Anthropic backend uses your existing `claude login` session — no API key needed.
+
+## Post-session analysis
+
+```bash
+cc-health                  # check most recent session
+cc-health --last 5         # check last 5 sessions
+cc-health session.jsonl    # check a specific file
+cc-health --watch          # watch for new sessions and auto-check
+```
+
+`cc-health` reads Claude Code's JSONL session logs and flags:
+
+| Flag | What it means |
+|---|---|
+| `TOOL_LOOP` | Same tool called with identical params 2+ times — model stuck in a retry loop |
+| `WRONG_PARAMS` | Known bad patterns: `pages:""` on Read (gpt-4o), `ReadFile` instead of `Read` (qwen3) |
+| `RAW_XML` | `<function=...>` leaked as plain text — model partially trained on tool syntax |
+| `CONTEXT_CAP` | All turns show identical `input_tokens` — history being truncated each call |
+| `SYNTHETIC_ERROR` | API call died before reaching any model — LiteLLM config issue |
+| `ROLE_SWITCH` | Model responded as a different assistant persona mid-session |
+| `ZERO_OUTPUT` | Session produced no substantive end_turn text — task not completed |
+
+## Design
+
+There are two distinct sources of model knowledge, and they are deliberately kept separate:
+
+**Dynamic facts** (read live from the Ollama API via `ollama_resolver.py`):
+- Which models are installed
+- Real `num_ctx` from the modelfile and native context length from model weights
+- Architecture, parameter size, quantization, capabilities
+
+**Curated knowledge** (stored in `model_profiles.json`):
+- `tool_compat` rating: `native` / `partial` / `broken`
+- `known_issues` from observed session behavior
+- Human notes and recommendations
+
+These are never mixed. `model_profiles.json` contains no `num_ctx` values, no parameter counts, nothing that Ollama already knows. This way the two sources can never contradict each other or go stale independently.
+
+### Profile lookup chain
+
+For any Ollama model, `ollama_resolver.py` runs this chain:
+
+1. **Exact match** — full model name (e.g. `qwen3-coder:latest` is rated `broken` specifically)
+2. **Family prefix** — progressively shorter prefix matches (`qwen3-coder`, `devstral`, `llama3`...)
+3. **Architecture** — the `general.architecture` string from Ollama's `model_info` (e.g. `qwen3`, `llama`)
+4. **Unknown fallback** — warns the user, proceeds with conservative defaults
+
+This means a brand new model you just pulled gets a sensible answer based on its architecture, even if it has no explicit profile entry.
+
+### num_ctx resolution
+
+`num_ctx` is resolved in priority order:
+
+1. If the modelfile explicitly sets `num_ctx` → use that value (model author or user chose it), but warn if it's below 16K
+2. Else use the native `context_length` from model weights (from `model_info`), capped at 131072
+3. Absolute fallback: 32768
+
+The resolved value is exported as `OLLAMA_NUM_CTX` before launching Claude Code. You never have to set this manually.
+
+### drop_params
+
+LiteLLM is always configured with `drop_params: true`. This silently strips Claude-specific parameters (like `context_management`) that non-Anthropic models reject with HTTP 400. This is the root cause of the Gemini session failure documented in session `2e393533`.
+
+## Compatibility ratings
+
+Ratings are derived from real Claude Code session JSONL data:
+
+| Rating | Meaning |
+|---|---|
+| ✅ `native` | Full Claude Code tool protocol support. No known issues. |
+| ⚠️ `partial` | Works for most tasks. Known issues shown as warnings before launch. |
+| ❌ `broken` | Fundamental tool-calling incompatibilities. Must type `yes` to proceed. |
+
+### Known issues by model (from session data)
+
+**`gpt-4o`** (session `a7385301`): Always passes `pages:""` on `Read` tool calls — an invalid value Claude Code rejects. Retried identically 5 times without self-correction. Never fell back to `Bash`. Final response incorrectly blamed the user's filesystem.
+
+**`gemini-2.0-flash`** (session `2e393533`): Died immediately with HTTP 400 because LiteLLM forwarded Claude Code's `context_management` param without `drop_params: true`. Zero tokens consumed, zero output. Fixed by enforcing `drop_params: true` in the generated config.
+
+**`qwen3-coder:latest`** (session `84b1c5cc`): Called `ReadFile` (hallucinated tool name), used `file_path` instead of `path`, read the wrong files, spontaneously became a Google Drive assistant, emitted raw `<function=...>` XML as plain text, and was capped at 32768 input tokens every turn due to a missing `num_ctx` setting.
+
+**`claude-sonnet-4-6`** (session `97299b69`): 100% success rate, 92.2% cache efficiency, 340 output tokens/turn, correct tool usage throughout. The baseline all other models are compared against.
+
+## Adding a new profile
+
+Edit `model_profiles.json`. Add to `exact` for a specific model tag, or `families` for a whole model family:
+
+```json
+"families": {
+  "my-new-model": {
+    "tool_compat": "partial",
+    "known_issues": [
+      "some_issue: Description of the problem and when it manifests."
+    ],
+    "notes": "Human-readable recommendation.",
+    "session_evidence": ["session-uuid-here"]
+  }
+}
+```
+
+Run `cc-health` after a test session to gather evidence before writing a profile entry.
+
+## Extending LiteLLM model support
+
+Edit the generated config at `~/.cache/agentrun/litellm_config.yaml`, or re-run:
+
 ```bash
 claude-controller --setup-litellm
 ```
 
-This creates `~/.config/litellm/config.yaml` with all OpenAI and Gemini models pre-configured.
-
-### 5. Add API keys
-```bash
-mkdir -p ~/.config/claude-controller
-cat >> ~/.config/claude-controller/keys.env << 'EOF'
-OPENAI_API_KEY=sk-your-openai-key-here
-GEMINI_API_KEY=your-gemini-key-here
-EOF
-chmod 600 ~/.config/claude-controller/keys.env
-```
-
-Get keys from:
-- OpenAI: https://platform.openai.com/api-keys
-- Gemini: https://aistudio.google.com/apikey
-
-### 6. Verify Ollama is running
-```bash
-sudo systemctl status ollama
-ollama list
-```
-
----
-
-## Usage
-
-### Normal workflow — just run it
-```bash
-claude-controller
-```
-
-Pick a backend, pick a model — Claude Code launches automatically.
-
-### Other commands
-```bash
-claude-controller --status         # show current backend, model, env vars
-claude-controller --list           # list all supported backends
-claude-controller --stop-litellm   # stop the LiteLLM proxy
-claude-controller --setup-litellm  # regenerate LiteLLM config file
-claude-controller --help           # show help
-```
-
-### Apply selection to current shell (without launching)
-```bash
-source <(claude-controller --export)
-# Then manually launch:
-ollama launch claude --model $CLAUDE_MODEL   # Ollama
-claude --model $CLAUDE_MODEL                 # API backends
-```
-
----
-
-## LiteLLM config
-
-The LiteLLM config lives at `~/.config/litellm/config.yaml`. The key setting that makes Claude Code work with non-Anthropic models is `drop_params: true` — it silently drops parameters that Claude Code sends but Gemini/OpenAI don't understand.
-
-```yaml
-model_list:
-  - model_name: gpt-4o
-    litellm_params:
-      model: openai/gpt-4o
-      api_key: os.environ/OPENAI_API_KEY
-
-  - model_name: gemini/gemini-2.0-flash
-    litellm_params:
-      model: gemini/gemini-2.0-flash
-      api_key: os.environ/GEMINI_API_KEY
-
-general_settings:
-  master_key: sk-litellm-local
-
-litellm_settings:
-  drop_params: true          # ← required for Claude Code compatibility
-```
-
----
-
-## How it works internally
-
-```
-claude-controller
-    │
-    ├─ Ollama ──────────────────────────────► Ollama :11434
-    │   ANTHROPIC_AUTH_TOKEN=ollama            (local models)
-    │   ANTHROPIC_BASE_URL=localhost:11434
-    │
-    ├─ Anthropic ───────────────────────────► Anthropic API
-    │   uses existing claude login session      (claude-sonnet, opus)
-    │   no BASE_URL override
-    │
-    ├─ OpenAI ──────────────────────────────► LiteLLM :11435 ──► OpenAI
-    │   ANTHROPIC_AUTH_TOKEN=sk-litellm-local  (gpt-4o, o3-mini)
-    │   ANTHROPIC_BASE_URL=localhost:11435
-    │
-    └─ Gemini ──────────────────────────────► LiteLLM :11435 ──► Gemini
-        ANTHROPIC_AUTH_TOKEN=sk-litellm-local  (gemini-2.0-flash, 2.5-pro)
-        ANTHROPIC_BASE_URL=localhost:11435
-```
-
-LiteLLM acts as a translation layer — Claude Code speaks Anthropic's API format, and LiteLLM converts it to whatever format OpenAI or Gemini expects.
-
----
-
-## File locations
-
-| File | Purpose |
-|------|---------|
-| `~/.config/claude-controller/keys.env` | API keys storage (chmod 600) |
-| `~/.config/litellm/config.yaml` | LiteLLM model definitions |
-| `~/.cache/agentrun/backend_state.json` | Last selected backend + model |
-| `~/.cache/agentrun/model_env.sh` | Exported env vars for current selection |
-| `~/.cache/agentrun/litellm.log` | LiteLLM proxy logs |
-| `~/.cache/agentrun/litellm.pid` | LiteLLM process ID |
-
----
-
-## Troubleshooting
-
-**`claude-controller: command not found`**
-```bash
-export PATH="$HOME/.local/bin:$PATH"
-source ~/.bashrc
-```
-
-**LiteLLM port already in use**
-```bash
-sudo lsof -ti :11435 | xargs kill -9 2>/dev/null || true
-claude-controller
-```
-
-**Gemini: `API key not valid`**
-
-The Gemini key in `keys.env` isn't reaching LiteLLM. Hardcode it in the config:
-```bash
-# Get your key
-KEY=$(grep GEMINI_API_KEY ~/.config/claude-controller/keys.env | cut -d= -f2-)
-# Update config to use literal key instead of os.environ reference
-sed -i "s|os.environ/GEMINI_API_KEY|$KEY|g" ~/.config/litellm/config.yaml
-# Restart LiteLLM
-sudo lsof -ti :11435 | xargs kill -9 2>/dev/null || true
-claude-controller
-```
-
-**Claude Code shows `API Usage Billing` instead of local model**
-
-Your Ollama env vars aren't active. Run:
-```bash
-source <(claude-controller --export)
-```
-
-**`litellm.UnsupportedParamsError` for Gemini**
-
-The `drop_params: true` is missing from your LiteLLM config. Add it:
-```bash
-echo "
-litellm_settings:
-  drop_params: true" >> ~/.config/litellm/config.yaml
-sudo lsof -ti :11435 | xargs kill -9 2>/dev/null || true
-claude-controller
-```
-
-**Check LiteLLM logs**
-```bash
-cat ~/.cache/agentrun/litellm.log
-```
-
----
-
-## When to use which backend
-
-| Situation | Backend |
-|-----------|---------|
-| Privacy, offline, free | Ollama |
-| Best Claude quality (Pro/Max plan) | Anthropic |
-| GPT-4o specifically | OpenAI via LiteLLM |
-| Gemini 2.0 Flash (fast + cheap) | Gemini via LiteLLM |
-| Gemini 2.5 Pro (strong reasoning) | Gemini via LiteLLM |
+The config always includes `drop_params: true`. Do not remove it.
